@@ -1226,6 +1226,15 @@ class AutoSEO_Publisher {
             }
         }
 
+        // A fresh connect has no override flag and often no fingerprint.
+        // Posts the customer edited while the plugin was off, and posts this
+        // plugin only matched by title, must keep their current body and title.
+        $this->protect_divergent_wordpress_copy($article, $existing_post);
+        $manual_content_override = get_post_meta($existing_post->ID, '_autoseo_manual_content_override', true);
+        $title_override = (bool) get_post_meta($existing_post->ID, '_autoseo_manual_title_override', true);
+        $excerpt_override = (bool) get_post_meta($existing_post->ID, '_autoseo_manual_excerpt_override', true);
+        $tags_override = (bool) get_post_meta($existing_post->ID, '_autoseo_manual_tags_override', true);
+
         // Only an explicit "Use the AutoSEO version" action may replace a
         // WordPress edit. Automatic syncs, author-box updates, and backlink
         // pushes keep the fields the user changed.
@@ -1246,6 +1255,22 @@ class AutoSEO_Publisher {
             $tags_override = false;
             $this->log_debug(sprintf(
                 'Post %d WordPress edit flags cleared for explicit AutoSEO replace',
+                $existing_post->ID
+            ));
+        }
+
+        // The site asked us to create new posts and leave existing ones alone.
+        // This request only. Turning the option off later can update a post
+        // AutoSEO still owns. A real WordPress edit keeps its own flags.
+        $leave_existing_post = get_option('autoseo_publish_new_only') === '1' && !$replace_wordpress_body;
+        if ($leave_existing_post) {
+            $manual_content_override = true;
+            $title_override = true;
+            $excerpt_override = true;
+            $tags_override = true;
+            $skip_image_downloads = true;
+            $this->log_debug(sprintf(
+                'Post %d left unchanged: this site only publishes new articles',
                 $existing_post->ID
             ));
         }
@@ -1305,20 +1330,26 @@ class AutoSEO_Publisher {
                 }
             }
 
-            $wpdb->update(
-                $wpdb->posts,
-                $update_row,
-                array('ID' => $existing_post->ID),
-                $update_formats,
-                array('%d')
-            );
-            clean_post_cache($existing_post->ID);
+            if (!$leave_existing_post) {
+                $wpdb->update(
+                    $wpdb->posts,
+                    $update_row,
+                    array('ID' => $existing_post->ID),
+                    $update_formats,
+                    array('%d')
+                );
+                clean_post_cache($existing_post->ID);
+            }
             update_post_meta($existing_post->ID, '_autoseo_article_id', $article->autoseo_id);
             update_post_meta($existing_post->ID, '_autoseo_managed', '1');
 
             // Patch generated blocks into the stored body. The rest of the
             // user's article stays as they saved it.
+            // "New posts only" does not patch the stored body at all.
             $preserved_content = (string) $existing_post->post_content;
+            if ($leave_existing_post) {
+                $patched_content = $preserved_content;
+            } else {
             $patched_content = $this->sync_generated_fragments_into_content(
                 $existing_post->ID,
                 $preserved_content,
@@ -1335,6 +1366,7 @@ class AutoSEO_Publisher {
                 $backlink_result = $this->insert_missing_backlinks($patched_content, $backlink_targets);
                 $patched_content = $backlink_result['content'];
                 $backlink_skip_urls = $backlink_result['skipped'];
+            }
             }
             if ($patched_content !== $preserved_content) {
                 $wpdb->update(
@@ -1482,16 +1514,25 @@ class AutoSEO_Publisher {
                         $new_hero_url
                     ));
                 } elseif (empty($current_hero_url) && $has_featured_image) {
-                    // Post has a featured image but no AutoSEO tracking URL.
-                    // The existing thumbnail may have been set by the WordPress theme,
-                    // another plugin, or from a pre-existing post matched by title —
-                    // not necessarily the correct AutoSEO hero image.
-                    // Re-download to ensure the correct hero image is used.
-                    $should_download_hero = true;
-                    $this->log_debug(sprintf(
-                        'Hero image download needed for post %d - featured image exists but no AutoSEO tracking URL (ensuring correct hero image)',
-                        $existing_post->ID
-                    ));
+                    if ($manual_content_override || $page_builder) {
+                        // The featured image belongs to the existing post. A connect
+                        // must not replace it with the AutoSEO hero.
+                        $this->log_debug(sprintf(
+                            'Hero image kept for post %d - existing featured image was not set by AutoSEO',
+                            $existing_post->ID
+                        ));
+                    } else {
+                        // Post has a featured image but no AutoSEO tracking URL.
+                        // The existing thumbnail may have been set by the WordPress theme,
+                        // another plugin, or from a pre-existing post matched by title —
+                        // not necessarily the correct AutoSEO hero image.
+                        // Re-download to ensure the correct hero image is used.
+                        $should_download_hero = true;
+                        $this->log_debug(sprintf(
+                            'Hero image download needed for post %d - featured image exists but no AutoSEO tracking URL (ensuring correct hero image)',
+                            $existing_post->ID
+                        ));
+                    }
                 } else {
                     // URL unchanged — verify the thumbnail was actually set by AutoSEO.
                     $autoseo_attachment_id = get_post_meta($existing_post->ID, '_autoseo_hero_attachment_id', true);
@@ -1999,6 +2040,70 @@ class AutoSEO_Publisher {
             $this->remember_generated_fragment($post_id, $kind, self::find_generated_fragment($content, $kind));
         }
         update_post_meta($post_id, '_autoseo_body_fingerprint', self::body_fingerprint($content));
+        update_post_meta($post_id, '_autoseo_written_title', trim(wp_strip_all_tags((string) $post->post_title)));
+    }
+
+    /**
+     * Keep the body and title of an existing post when AutoSEO cannot prove
+     * it wrote the current text.
+     *
+     * No fingerprint means this plugin has no record of a previous write.
+     * A different body or title is treated as a WordPress edit. The same
+     * text is recorded, so a later real AutoSEO update can still land.
+     * Only replace_wordpress_body ("Use the AutoSEO version") may replace it.
+     *
+     * @param object $article Sync-table article
+     * @param WP_Post $existing_post Existing WordPress post
+     */
+    private function protect_divergent_wordpress_copy($article, $existing_post) {
+        if (!empty($article->replace_wordpress_body)) {
+            return;
+        }
+
+        $post_id = (int) $existing_post->ID;
+        $incoming_html = $this->normalize_youtube_embed_markup((string) $article->content);
+        $current_fingerprint = self::body_fingerprint((string) $existing_post->post_content);
+        $stored_fingerprint = (string) get_post_meta($post_id, '_autoseo_body_fingerprint', true);
+
+        if ($stored_fingerprint !== '') {
+            $body_is_foreign = $current_fingerprint !== $stored_fingerprint;
+        } else {
+            $body_is_foreign = $current_fingerprint !== self::body_fingerprint($incoming_html);
+            if (!$body_is_foreign) {
+                update_post_meta($post_id, '_autoseo_body_fingerprint', $current_fingerprint);
+            }
+        }
+
+        if ($body_is_foreign && !get_post_meta($post_id, '_autoseo_manual_content_override', true)) {
+            update_post_meta($post_id, '_autoseo_manual_content_override', '1');
+            update_post_meta($post_id, '_autoseo_manual_content_override_at', current_time('mysql'));
+            $this->log_debug(sprintf(
+                'Post %d body kept: it differs from the last AutoSEO write, or AutoSEO has no record of that write',
+                $post_id
+            ));
+        }
+
+        $incoming_title = trim(wp_strip_all_tags((string) ($article->title ?? '')));
+        $current_title = trim(wp_strip_all_tags((string) $existing_post->post_title));
+        $stored_title = get_post_meta($post_id, '_autoseo_written_title', true);
+        $stored_title = is_string($stored_title) ? trim($stored_title) : '';
+
+        if ($stored_title !== '') {
+            $title_is_foreign = $current_title !== $stored_title;
+        } else {
+            $title_is_foreign = $incoming_title !== '' && $current_title !== '' && $current_title !== $incoming_title;
+            if (!$title_is_foreign && $current_title !== '') {
+                update_post_meta($post_id, '_autoseo_written_title', $current_title);
+            }
+        }
+
+        if ($title_is_foreign && !get_post_meta($post_id, '_autoseo_manual_title_override', true)) {
+            update_post_meta($post_id, '_autoseo_manual_title_override', '1');
+            $this->log_debug(sprintf(
+                'Post %d title kept: it differs from the last AutoSEO title, or AutoSEO has no record of that title',
+                $post_id
+            ));
+        }
     }
 
     /**

@@ -90,7 +90,7 @@ class AutoSEO_API {
      * @param array|null $pushed_articles Articles pushed directly from the server (bypasses API call)
      * @return array|WP_Error
      */
-    public function sync_articles($force_resync = false, $pushed_articles = null, $deleted_article_ids = null, $auto_publish = null) {
+    public function sync_articles($force_resync = false, $pushed_articles = null, $deleted_article_ids = null, $auto_publish = null, $publish_new_only = null) {
         global $wpdb;
 
         if (empty($this->api_key) && $pushed_articles === null) {
@@ -183,7 +183,7 @@ class AutoSEO_API {
         }
 
         try {
-            return $this->do_sync_articles($force_resync, $pushed_articles, $deleted_article_ids, $auto_publish);
+            return $this->do_sync_articles($force_resync, $pushed_articles, $deleted_article_ids, $auto_publish, $publish_new_only);
         } finally {
             if ($lock_held) {
                 $this->release_sync_lock($lock_key, $lock_value);
@@ -216,7 +216,7 @@ class AutoSEO_API {
      * @param array|null $pushed_articles Articles pushed directly from the server (bypasses API call)
      * @return array|WP_Error
      */
-    private function do_sync_articles($force_resync = false, $pushed_articles = null, $deleted_article_ids_from_trigger = null, $auto_publish_override = null) {
+    private function do_sync_articles($force_resync = false, $pushed_articles = null, $deleted_article_ids_from_trigger = null, $auto_publish_override = null, $publish_new_only = null) {
         global $wpdb;
 
         // In push mode, the server pushes images separately after articles are processed.
@@ -229,6 +229,10 @@ class AutoSEO_API {
         // or just stored in the sync table. Comes from either the API response (pull mode)
         // or the trigger-sync request parameter (push mode).
         $auto_publish = ($auto_publish_override !== null) ? $auto_publish_override : true;
+
+        if ($publish_new_only !== null) {
+            update_option('autoseo_publish_new_only', $publish_new_only ? '1' : '0', false);
+        }
 
         if ($is_push_mode) {
             $this->log_debug(sprintf('Processing %d pushed articles from server (no API call needed, images will be pushed separately)', count($pushed_articles)));
@@ -278,6 +282,9 @@ class AutoSEO_API {
             // Server tells us whether auto-publish is enabled for this site
             if (isset($data['auto_publish'])) {
                 $auto_publish = (bool) $data['auto_publish'];
+            }
+            if (array_key_exists('publish_new_only', $data)) {
+                update_option('autoseo_publish_new_only', !empty($data['publish_new_only']) ? '1' : '0', false);
             }
         }
         $table_name = $wpdb->prefix . 'autoseo_articles';

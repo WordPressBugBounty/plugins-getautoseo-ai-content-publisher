@@ -4,7 +4,7 @@ Tags: seo, ai, content, automation, articles
 Requires at least: 5.0
 Tested up to: 6.9
 Requires PHP: 7.4
-Stable tag: 1.3.125
+Stable tag: 1.3.126
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -111,6 +111,10 @@ Yes, all communication with the AutoSEO API uses secure HTTPS connections and au
 4. Article Preview - Review content before publishing
 
 == Changelog ==
+
+= 1.3.126 =
+* Your own edits in WordPress stay safe. When you connect AutoSEO, it no longer replaces a post you changed in WordPress. Click "Use the AutoSEO version" in AutoSEO when you want the AutoSEO text back.
+* New option: only add new articles to WordPress. AutoSEO then leaves your existing posts alone.
 
 = 1.3.125 =
 * Infographics in your articles stay sharp. A tall infographic is no longer shrunk and then stretched on the page. Articles you already published use the full image too.

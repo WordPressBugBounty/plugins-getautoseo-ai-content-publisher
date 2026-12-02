@@ -4,7 +4,7 @@ Tags: seo, ai, content, automation, articles
 Requires at least: 5.0
 Tested up to: 6.9
 Requires PHP: 7.4
-Stable tag: 1.3.126
+Stable tag: 1.3.127
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -111,6 +111,9 @@ Yes, all communication with the AutoSEO API uses secure HTTPS connections and au
 4. Article Preview - Review content before publishing
 
 == Changelog ==
+
+= 1.3.127 =
+* Table of contents links go straight to the section. Links in older posts no longer pass through a redirect, so clicks don't reload the page and SEO tools stop reporting "links to redirects".
 
 = 1.3.126 =
 * Your own edits in WordPress stay safe. When you connect AutoSEO, it no longer replaces a post you changed in WordPress. Click "Use the AutoSEO version" in AutoSEO when you want the AutoSEO text back.

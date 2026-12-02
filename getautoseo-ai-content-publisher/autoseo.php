@@ -3,7 +3,7 @@
  * Plugin Name: GetAutoSEO AI Tool
  * Plugin URI: https://getautoseo.com
  * Description: Automate your SEO content creation and publishing with AI-powered tools. Generate high-quality articles, optimize for search engines, and publish directly to your WordPress site.
- * Version: 1.3.126
+ * Version: 1.3.127
  * Author: GetAutoSEO Team
  * License: GPL v2 or later
  * License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -20,7 +20,7 @@ if (!defined('ABSPATH')) {
 }
 
 // Define plugin constants
-define('AUTOSEO_VERSION', '1.3.126');
+define('AUTOSEO_VERSION', '1.3.127');
 define('AUTOSEO_PLUGIN_DIR', plugin_dir_path(__FILE__));
 define('AUTOSEO_PLUGIN_URL', plugin_dir_url(__FILE__));
 define('AUTOSEO_PLUGIN_BASENAME', plugin_basename(__FILE__));
@@ -183,6 +183,10 @@ class AutoSEO_Plugin {
 
         // Unwrap legacy heading anchor links that break layout in some themes
         add_filter('the_content', array($this, 'normalize_autoseo_heading_anchors'), 6);
+
+        // Point links to this post's own sections at its exact permalink (older
+        // syncs dropped the trailing slash, so every TOC click hit a 301)
+        add_filter('the_content', array($this, 'normalize_self_section_links'), 7);
 
         // Keep YouTube embeds responsive even when inline styles were stripped before sync.
         add_filter('the_content', array($this, 'normalize_youtube_embed_markup'), 9);
@@ -4971,6 +4975,77 @@ class AutoSEO_Plugin {
                     return '<h2 id="' . esc_attr($slug) . '">' . $headingHtml . '</h2>';
                 }
                 return '<h2 id="' . esc_attr($slug) . '"' . $attributes . '>' . $headingHtml . '</h2>';
+            },
+            $content
+        ) ?? $content;
+    }
+
+    /**
+     * Rewrite links to a section of the current post so they use its exact
+     * permalink at render time.
+     *
+     * Before AutoSEO 2026-12-01, table of contents links were sent as
+     * "{post url without trailing slash}#section". With "/slug/" permalinks
+     * WordPress answers that with a 301, so each TOC click reloaded the page
+     * and SEO tools reported links to redirects. Posts the site owner edited
+     * keep their body on re-sync, so this fixes them without touching the
+     * stored content. Links to other pages are left alone.
+     */
+    public function normalize_self_section_links($content) {
+        if (!is_string($content) || $content === '' || !is_singular('post') || !in_the_loop() || !is_main_query()) {
+            return $content;
+        }
+
+        $post = get_post();
+        if (!$post || !get_post_meta($post->ID, '_autoseo_article_id', true)) {
+            return $content;
+        }
+
+        $permalink = get_permalink($post);
+        if (!is_string($permalink) || $permalink === '' || strpos($content, '#') === false) {
+            return $content;
+        }
+
+        return self::rewrite_self_section_links($content, $permalink);
+    }
+
+    /**
+     * @param string $content   Post HTML.
+     * @param string $permalink The post's permalink (no fragment).
+     */
+    public static function rewrite_self_section_links($content, $permalink) {
+        $target = wp_parse_url($permalink);
+        if (!is_array($target) || empty($target['host']) || !empty($target['query'])) {
+            return $content;
+        }
+
+        $target_host = preg_replace('/^www\./i', '', strtolower($target['host']));
+        $target_path = rtrim(isset($target['path']) ? $target['path'] : '', '/');
+        if ($target_path === '') {
+            // A post whose permalink is the site root: nothing to tell apart.
+            return $content;
+        }
+
+        return preg_replace_callback(
+            '/(<a\b[^>]*?\bhref\s*=\s*)(["\'])(https?:\/\/[^"\'#\s]+)#([^"\'\s]+)\2/i',
+            function ($m) use ($permalink, $target_host, $target_path) {
+                $url = html_entity_decode($m[3], ENT_QUOTES | ENT_HTML5, 'UTF-8');
+                if ($url === $permalink) {
+                    return $m[0];
+                }
+
+                $parts = wp_parse_url($url);
+                if (!is_array($parts) || empty($parts['host']) || !empty($parts['query'])) {
+                    return $m[0];
+                }
+
+                $host = preg_replace('/^www\./i', '', strtolower($parts['host']));
+                $path = rtrim(isset($parts['path']) ? $parts['path'] : '', '/');
+                if ($host !== $target_host || $path !== $target_path) {
+                    return $m[0];
+                }
+
+                return $m[1] . $m[2] . esc_url($permalink) . '#' . $m[4] . $m[2];
             },
             $content
         ) ?? $content;

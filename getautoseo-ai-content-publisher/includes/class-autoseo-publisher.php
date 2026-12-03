@@ -10,7 +10,9 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
+require_once __DIR__ . '/class-autoseo-publish-claim.php';
 require_once __DIR__ . '/class-autoseo-infographic-image.php';
+require_once __DIR__ . '/class-autoseo-publication-guard.php';
 
 class AutoSEO_Publisher {
 
@@ -167,13 +169,27 @@ class AutoSEO_Publisher {
 
         $table_name = $wpdb->prefix . 'autoseo_articles';
 
-        // Atomic claim: UPDATE status to 'publishing' only if currently 'pending'.
-        // If another process already claimed this article, rows_affected = 0 → bail out.
-        // This prevents two concurrent publish_article() calls from both creating WP posts.
+        // Atomic claim. One UPDATE wins.
+        // pending is the normal case.
+        // published or publishing with no post is a stuck row from a publish
+        // that stopped before wp_insert_post. A publishing row whose synced_at
+        // is still inside the fresh window is left for the other process.
+        // synced_at is site local time, so the cutoff is local time too.
+        $stale_before_local = get_date_from_gmt(gmdate('Y-m-d H:i:s', time() - AutoSEO_Publish_Claim::STALE_SECONDS));
         // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
         $claimed = $wpdb->query($wpdb->prepare(
-            "UPDATE {$table_name} SET status = 'publishing' WHERE id = %d AND status = 'pending'",
-            $article_table_id
+            "UPDATE {$table_name} SET status = 'publishing'
+             WHERE id = %d
+             AND (
+                status = 'pending'
+                OR (
+                    (post_id IS NULL OR post_id = 0)
+                    AND status IN ('published', 'publishing')
+                    AND (status <> 'publishing' OR synced_at IS NULL OR synced_at < %s)
+                )
+             )",
+            $article_table_id,
+            $stale_before_local
         ));
 
         if (!$claimed) {
@@ -185,7 +201,7 @@ class AutoSEO_Publisher {
                 $article_table_id
             ));
 
-            if ($article && $article->post_id) {
+            if ($article && AutoSEO_Publish_Claim::has_post_link($article->post_id)) {
                 // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
                 $db_status = $wpdb->get_var($wpdb->prepare(
                     "SELECT post_status FROM {$wpdb->posts} WHERE ID = %d AND post_type = 'post' LIMIT 1",
@@ -207,6 +223,7 @@ class AutoSEO_Publisher {
             return new WP_Error('publish_skipped', __('Article already being published by another process', 'getautoseo-ai-content-publisher'));
         }
 
+        try {
         // Re-read article after claiming
         // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
         $article = $wpdb->get_row($wpdb->prepare(
@@ -218,8 +235,9 @@ class AutoSEO_Publisher {
             return new WP_Error('article_not_found', __('Article not found in sync table', 'getautoseo-ai-content-publisher'));
         }
 
-        // Check if article already has a WordPress post linked
-        if ($article->post_id) {
+        // Check if article already has a WordPress post linked.
+        // post_id 0 is not a post. get_post(0) returns the global post.
+        if (AutoSEO_Publish_Claim::has_post_link($article->post_id)) {
             $existing_post = get_post($article->post_id);
             // Direct DB check bypasses WP object cache which can return stale/phantom posts
             // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
@@ -597,6 +615,7 @@ class AutoSEO_Publisher {
 
         $this->sync_content_to_acf_fields($post_id);
         $this->remember_autoseo_body($post_id);
+        $this->remember_publication_date_we_wrote($post_id);
 
         // Update sync table with post_id and published status
         $wpdb->update(
@@ -652,6 +671,30 @@ class AutoSEO_Publisher {
             'post_id' => $post_id,
             'published_url' => $published_url,
         );
+        } finally {
+            // A failed insert, a PHP error, or a timeout after the claim used
+            // to leave status=publishing and post_id NULL. The next attempt
+            // then refused the row forever. Release the claim when no post
+            // was linked. A successful publish has already set status to
+            // published or written a post_id, so this UPDATE does not match.
+            $this->release_unpublished_claim($table_name, $article_table_id);
+        }
+    }
+
+    /**
+     * Put a claimed row back to pending when this attempt did not link a post.
+     *
+     * @param string $table_name
+     * @param int $article_table_id
+     */
+    private function release_unpublished_claim($table_name, $article_table_id) {
+        global $wpdb;
+
+        // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+        $wpdb->query($wpdb->prepare(
+            "UPDATE {$table_name} SET status = 'pending' WHERE id = %d AND status = 'publishing' AND (post_id IS NULL OR post_id = 0)",
+            $article_table_id
+        ));
     }
 
     /**
@@ -1129,13 +1172,13 @@ class AutoSEO_Publisher {
             ));
         }
 
-        // Don't set post_category on update - preserve whatever category the user has chosen
+        // Don't set post_category on update - preserve whatever category the user has chosen.
+        // Date and status are applied below, and only when the user has not set them.
         $post_data = array(
             'ID' => $existing_post->ID,
             'post_title' => !empty($article->title) ? $article->title : $existing_post->post_title,
             'post_content' => $this->normalize_youtube_embed_markup($article->content),
             'post_excerpt' => isset($article->excerpt) ? $article->excerpt : '',
-            'post_status' => 'publish',
             'post_author' => $post_author,
             'meta_input' => array(
                 '_autoseo_article_id' => $article->autoseo_id,
@@ -1143,32 +1186,29 @@ class AutoSEO_Publisher {
             ),
         );
 
-        // Update post date if intended_published_at is provided and differs from current.
-        // Cap to current time if in the future — WordPress auto-converts post_status
-        // from 'publish' to 'future' for future dates, which breaks force-republish.
-        if (!empty($article->intended_published_at)) {
-            $new_gmt = $article->intended_published_at;
-            $now_gmt = gmdate('Y-m-d H:i:s');
-            if (strtotime($new_gmt) > strtotime($now_gmt)) {
-                $this->log_debug(sprintf(
-                    'Intended date %s is in the future for post %d — using current time to avoid WordPress scheduling',
-                    $new_gmt,
-                    $existing_post->ID
-                ));
-                $new_gmt = $now_gmt;
-            }
-            $current_gmt = $existing_post->post_date_gmt;
-            if ($new_gmt !== $current_gmt) {
-                $post_data['post_date_gmt'] = $new_gmt;
-                $post_data['post_date'] = get_date_from_gmt($new_gmt);
-                $this->log_debug(sprintf(
-                    'Updating post date for post %d: old GMT=%s, new GMT=%s, new local=%s',
-                    $existing_post->ID,
-                    $current_gmt,
-                    $new_gmt,
-                    $post_data['post_date']
-                ));
-            }
+        $publication = $this->publication_decision_for_post($existing_post, $article);
+        if (!empty($publication['set_status'])) {
+            $post_data['post_status'] = $publication['set_status'];
+        }
+        if (!empty($publication['set_date_gmt'])) {
+            $post_data['post_date_gmt'] = $publication['set_date_gmt'];
+            $post_data['post_date'] = get_date_from_gmt($publication['set_date_gmt']);
+            $this->log_debug(sprintf(
+                'Updating post date for post %d: old GMT=%s, new GMT=%s, new local=%s (%s)',
+                $existing_post->ID,
+                $existing_post->post_date_gmt,
+                $publication['set_date_gmt'],
+                $post_data['post_date'],
+                $publication['reason']
+            ));
+        } else {
+            $this->log_debug(sprintf(
+                'Keeping publication date and status for post %d (status=%s, GMT=%s, %s)',
+                $existing_post->ID,
+                $existing_post->post_status,
+                $existing_post->post_date_gmt,
+                $publication['reason']
+            ));
         }
 
         // Slug policy: keep the existing slug for normal content updates to
@@ -1280,11 +1320,15 @@ class AutoSEO_Publisher {
             // untouched. We avoid wp_update_post here because it merges with
             // the existing row and re-runs content_save_pre (KSES), which can
             // degrade user-authored HTML over many syncs.
+            // Do not force publish. A draft or a scheduled post stays that way.
             $update_row = array(
                 'post_author' => $post_author,
-                'post_status' => 'publish',
             );
-            $update_formats = array('%d', '%s');
+            $update_formats = array('%d');
+            if (!empty($post_data['post_status'])) {
+                $update_row['post_status'] = $post_data['post_status'];
+                $update_formats[] = '%s';
+            }
             if (!$title_override) {
                 $update_row = array(
                     'post_title' => !empty($article->title) ? $article->title : $existing_post->post_title,
@@ -1292,9 +1336,9 @@ class AutoSEO_Publisher {
                 array_unshift($update_formats, '%s');
             }
 
-            // A publication date changed in the AutoSEO dashboard must still
-            // reach a post whose body the user owns. $post_data only carries
-            // the date when it differs from the stored post (see above).
+            // A publication date changed in the AutoSEO dashboard still reaches
+            // a post whose body the user owns, unless the user set the date
+            // in WordPress. $post_data only carries the date in that case.
             if (!empty($post_data['post_date_gmt']) && !empty($post_data['post_date'])) {
                 $update_row['post_date'] = $post_data['post_date'];
                 $update_row['post_date_gmt'] = $post_data['post_date_gmt'];
@@ -1417,19 +1461,24 @@ class AutoSEO_Publisher {
                 return new WP_Error('update_failed', __('WordPress post update returned invalid result', 'getautoseo-ai-content-publisher'));
             }
 
-            // Verify the post is actually published in the DB after the update.
             // wp_update_post can return the ID even when the underlying UPDATE
-            // affected 0 rows (phantom post scenario).
+            // affected 0 rows (phantom post scenario). A scheduled or draft
+            // post is still a real post: only a missing row, or a live post
+            // that did not stay published, is a phantom.
             // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
             $verify_status = $wpdb->get_var($wpdb->prepare(
                 "SELECT post_status FROM {$wpdb->posts} WHERE ID = %d LIMIT 1",
                 $result
             ));
-            if ($verify_status !== 'publish') {
+            $expected_status = !empty($publication['set_status'])
+                ? $publication['set_status']
+                : (string) $existing_post->post_status;
+            if (!$verify_status || ($expected_status === 'publish' && $verify_status !== 'publish')) {
                 $this->log_debug(sprintf(
-                    'Post %d update appeared to succeed but post_status is "%s" (expected "publish") — post may be phantom',
+                    'Post %d update appeared to succeed but post_status is "%s" (expected "%s") — post may be phantom',
                     $result,
-                    $verify_status ?: 'NOT FOUND'
+                    $verify_status ?: 'NOT FOUND',
+                    $expected_status
                 ));
                 return new WP_Error('phantom_post', sprintf(
                     __('Post %d does not exist or is not published after update (status: %s)', 'getautoseo-ai-content-publisher'),
@@ -1438,6 +1487,12 @@ class AutoSEO_Publisher {
                 ));
             }
         }
+
+        $this->store_publication_decision(
+            $existing_post->ID,
+            $publication,
+            !empty($publication['set_date_gmt']) && empty($leave_existing_post)
+        );
         
         $this->log_debug(sprintf(
             'Successfully updated WordPress post %d',
@@ -1780,6 +1835,73 @@ class AutoSEO_Publisher {
             'published_url' => $published_url,
             'action' => 'updated',
         );
+    }
+
+    /**
+     * Decide which date and status an update may write.
+     * A date or status the user set in WordPress is left as they set it.
+     * A scheduled, draft, pending, or private post is not published by a sync.
+     *
+     * @param WP_Post $existing_post
+     * @param object $article
+     * @return array
+     */
+    private function publication_decision_for_post($existing_post, $article) {
+        $intended = !empty($article->intended_published_at) ? (string) $article->intended_published_at : null;
+
+        return AutoSEO_Publication_Guard::decide(
+            array(
+                'status' => (string) $existing_post->post_status,
+                'date_gmt' => (string) $existing_post->post_date_gmt,
+            ),
+            array(
+                'manual_date_override' => (bool) get_post_meta($existing_post->ID, '_autoseo_manual_date_override', true),
+                'manual_status_override' => (bool) get_post_meta($existing_post->ID, '_autoseo_manual_status_override', true),
+                'last_set_date_gmt' => (string) get_post_meta($existing_post->ID, '_autoseo_last_set_date_gmt', true),
+            ),
+            $intended,
+            gmdate('Y-m-d H:i:s')
+        );
+    }
+
+    /**
+     * Remember the decision after the post row was updated.
+     * The new AutoSEO date is stored only when this update wrote it.
+     *
+     * @param int $post_id
+     * @param array $decision
+     * @param bool $wrote_date
+     */
+    private function store_publication_decision($post_id, array $decision, $wrote_date) {
+        if (!empty($decision['persist_manual_date_override'])) {
+            update_post_meta($post_id, '_autoseo_manual_date_override', '1');
+        }
+
+        if ($wrote_date && !empty($decision['set_date_gmt'])) {
+            update_post_meta($post_id, '_autoseo_last_set_date_gmt', $decision['set_date_gmt']);
+        } elseif (!$wrote_date && !empty($decision['persist_last_set_date_gmt'])) {
+            update_post_meta($post_id, '_autoseo_last_set_date_gmt', $decision['persist_last_set_date_gmt']);
+        }
+
+        if (!empty($decision['set_status'])) {
+            update_post_meta($post_id, '_autoseo_last_set_status', $decision['set_status']);
+        }
+    }
+
+    /**
+     * Record the date this plugin just wrote, so a later sync can tell
+     * a user edit apart from that date.
+     *
+     * @param int $post_id
+     */
+    private function remember_publication_date_we_wrote($post_id) {
+        $post = get_post($post_id);
+        if (!$post || empty($post->post_date_gmt) || $post->post_date_gmt === '0000-00-00 00:00:00') {
+            return;
+        }
+
+        update_post_meta($post_id, '_autoseo_last_set_date_gmt', $post->post_date_gmt);
+        update_post_meta($post_id, '_autoseo_last_set_status', $post->post_status);
     }
 
     /**

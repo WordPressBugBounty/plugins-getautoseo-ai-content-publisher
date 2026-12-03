@@ -4,7 +4,7 @@ Tags: seo, ai, content, automation, articles
 Requires at least: 5.0
 Tested up to: 6.9
 Requires PHP: 7.4
-Stable tag: 1.3.127
+Stable tag: 1.3.128
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -111,6 +111,12 @@ Yes, all communication with the AutoSEO API uses secure HTTPS connections and au
 4. Article Preview - Review content before publishing
 
 == Changelog ==
+
+= 1.3.128 =
+* A publish that stops halfway no longer blocks the article. The next sync publishes it again when it is not already live on your site.
+* A date you set on a post in WordPress stays on that post. A later sync or rewrite does not change it.
+* A post you schedule, or save as a draft, stays that way. AutoSEO does not publish it on the next sync.
+* A date you change in AutoSEO still updates a post when you have not set your own date in WordPress.
 
 = 1.3.127 =
 * Table of contents links go straight to the section. Links in older posts no longer pass through a redirect, so clicks don't reload the page and SEO tools stop reporting "links to redirects".

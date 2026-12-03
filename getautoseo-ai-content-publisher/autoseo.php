@@ -3,7 +3,7 @@
  * Plugin Name: GetAutoSEO AI Tool
  * Plugin URI: https://getautoseo.com
  * Description: Automate your SEO content creation and publishing with AI-powered tools. Generate high-quality articles, optimize for search engines, and publish directly to your WordPress site.
- * Version: 1.3.127
+ * Version: 1.3.128
  * Author: GetAutoSEO Team
  * License: GPL v2 or later
  * License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -20,7 +20,7 @@ if (!defined('ABSPATH')) {
 }
 
 // Define plugin constants
-define('AUTOSEO_VERSION', '1.3.127');
+define('AUTOSEO_VERSION', '1.3.128');
 define('AUTOSEO_PLUGIN_DIR', plugin_dir_path(__FILE__));
 define('AUTOSEO_PLUGIN_URL', plugin_dir_url(__FILE__));
 define('AUTOSEO_PLUGIN_BASENAME', plugin_basename(__FILE__));
@@ -218,6 +218,7 @@ class AutoSEO_Plugin {
         // Load admin classes
         require_once AUTOSEO_PLUGIN_DIR . 'includes/class-autoseo-admin.php';
         require_once AUTOSEO_PLUGIN_DIR . 'includes/class-autoseo-api-key.php';
+        require_once AUTOSEO_PLUGIN_DIR . 'includes/class-autoseo-publish-claim.php';
         require_once AUTOSEO_PLUGIN_DIR . 'includes/class-autoseo-api.php';
         require_once AUTOSEO_PLUGIN_DIR . 'includes/class-autoseo-infographic-image.php';
         require_once AUTOSEO_PLUGIN_DIR . 'includes/class-autoseo-publisher.php';
@@ -4479,6 +4480,22 @@ class AutoSEO_Plugin {
             if ($incoming_excerpt !== trim((string) $original_post->post_excerpt)) {
                 update_post_meta($post_id, '_autoseo_manual_excerpt_override', '1');
                 $this->queue_wordpress_edit_notice($post_id);
+            }
+        }
+
+        // A date or status the person saves here is their schedule.
+        // Later syncs must not replace it. This is not a body edit, so it
+        // does not send the content-edited notice.
+        if (array_key_exists('post_date', $data)
+            && !AutoSEO_Publication_Guard::same_moment((string) $data['post_date'], (string) $original_post->post_date)
+        ) {
+            update_post_meta($post_id, '_autoseo_manual_date_override', '1');
+        }
+
+        if (array_key_exists('post_status', $data)) {
+            $incoming_status = (string) $data['post_status'];
+            if ($incoming_status !== '' && $incoming_status !== (string) $original_post->post_status) {
+                update_post_meta($post_id, '_autoseo_manual_status_override', '1');
             }
         }
 

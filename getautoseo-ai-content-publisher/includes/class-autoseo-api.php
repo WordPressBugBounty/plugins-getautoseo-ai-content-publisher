@@ -10,6 +10,8 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
+require_once __DIR__ . '/class-autoseo-publish-claim.php';
+
 class AutoSEO_API {
 
     /**
@@ -321,15 +323,22 @@ class AutoSEO_API {
         $started_at = microtime(true);
         $deferred_count = 0;
 
-        // Recover articles stuck in 'publishing' status (process crashed mid-publish).
-        // Reset to 'pending' if they've been in 'publishing' for over 300 seconds.
-        // Increased from 60s to 300s to match sync lock timeout and prevent
-        // resetting articles while image downloads are still in progress.
+        // Recover a publish that died before it created a WordPress post.
+        // synced_at is WordPress local time (current_time('mysql')). Compare it
+        // to a local cutoff. A UTC cutoff never matches on a site ahead of UTC,
+        // so the row stays 'publishing' forever.
+        // A 'published' row with no post_id cannot be claimed by the pending-only
+        // lock. Put it back to pending so this sync can publish it.
+        $stale_before_local = get_date_from_gmt(gmdate('Y-m-d H:i:s', time() - AutoSEO_Publish_Claim::STALE_SECONDS));
         // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
         $wpdb->query($wpdb->prepare(
-            "UPDATE {$table_name} SET status = 'pending' WHERE status = 'publishing' AND synced_at < %s",
-            gmdate('Y-m-d H:i:s', time() - 300)
+            "UPDATE {$table_name} SET status = 'pending'
+             WHERE status = 'publishing'
+             AND (synced_at IS NULL OR synced_at < %s)",
+            $stale_before_local
         ));
+        // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+        $wpdb->query("UPDATE {$table_name} SET status = 'pending' WHERE status = 'published' AND (post_id IS NULL OR post_id = 0)");
 
         // Check if this is the first sync (no articles in table yet)
         // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- $table_name is safely constructed from $wpdb->prefix
@@ -586,9 +595,46 @@ class AutoSEO_API {
                     continue;
                 }
 
-                // Check if article already published to WordPress (has a post_id)
-                // Also treat 'publishing' status as already-in-progress to avoid race conditions
-                $is_already_published = $existing && !$should_keep_trashed && (!empty($existing->post_id) || $existing->status === 'publishing');
+                // A publish that started recently, and has no post yet, is in progress.
+                // Leave that row alone. Do not rewrite it to 'published'.
+                // 'publishing' or 'published' with no post, after the fresh window,
+                // is stuck. The recovery query above already put those back to pending.
+                $publishing_is_fresh = false;
+                if ($existing && $existing->status === 'publishing') {
+                    $synced_at_utc = !empty($existing->synced_at) ? strtotime(get_gmt_from_date($existing->synced_at)) : 0;
+                    $publishing_is_fresh = AutoSEO_Publish_Claim::publishing_is_fresh($synced_at_utc);
+                }
+                if ($existing
+                    && $existing->status === 'publishing'
+                    && $publishing_is_fresh
+                    && !AutoSEO_Publish_Claim::has_post_link($existing->post_id)
+                ) {
+                    $this->log_debug(sprintf(
+                        'Article "%s" is still being published (lock is under %d seconds old)',
+                        $article['title'],
+                        AutoSEO_Publish_Claim::STALE_SECONDS
+                    ));
+                    if ($auto_publish) {
+                        $errors[] = sprintf(
+                            /* translators: 1: article title, 2: error message */
+                            __('Failed to publish article "%1$s": %2$s', 'getautoseo-ai-content-publisher'),
+                            $article['title'],
+                            __('Article already being published by another process', 'getautoseo-ai-content-publisher')
+                        );
+                    }
+                    continue;
+                }
+
+                // A linked WordPress post means the article is already on the site.
+                // A 'publishing' row is in progress only while it is fresh and has
+                // no post. That case continued above, so it is not claimed again here.
+                $is_already_published = $existing
+                    && !$should_keep_trashed
+                    && AutoSEO_Publish_Claim::sync_treats_row_as_published(
+                        $existing->status,
+                        $existing->post_id,
+                        $publishing_is_fresh
+                    );
                 
                 // Prepare article data
                 // If already published, keep 'published' status to avoid re-triggering publish_article()
